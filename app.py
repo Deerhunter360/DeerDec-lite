@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """DeerDec - EAS encoder / decoder / CGEN.   Run:  python app.py   (pip install -r requirements.txt)"""
+import dataclasses
 import html
 import os
 import queue
@@ -9,7 +10,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, Signal
 from endec.widgets import CountyPicker, FilterTable
 from PySide6.QtGui import QFont, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFormLayout, QGroupBox, QHBoxLayout,
@@ -19,6 +20,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFormLayout, 
 
 from endec import Alert, Config, Endec, defs
 from endec import cgen
+from endec import ean as ean_mod
 from endec.config import CONFIG_FILE
 from endec.player import play_wav, stop_audio
 from endec import audio_out
@@ -36,8 +38,11 @@ AUDIO_OK = ("Listening",)
 
 
 class MainWindow(QMainWindow):
+    update_found = Signal(str, str, str, bool)      # tag, url, notes, manual
     def __init__(self, cfg):
         super().__init__()
+        self.update_found.connect(self._on_update)
+        QTimer.singleShot(4000, lambda: self._check_updates(False))
         self.setWindowTitle("DeerDec Lite")
         self.setMinimumSize(640, 480)
         self._restore_geometry(cfg)
@@ -73,6 +78,7 @@ class MainWindow(QMainWindow):
         tabs = QTabWidget()
         tabs.addTab(self._monitor_tab(), "Monitor")
         QShortcut(QKeySequence("Ctrl+Shift+A"), self, activated=self._abort_alert)
+        QShortcut(QKeySequence("Ctrl+Shift+U"), self, activated=lambda: self._check_updates(True))
         self.log_tab = AlertLogTab(self.engine, self._show_entry, play_wav)
         tabs.addTab(self.log_tab, "Alert Log")
         self.map_server, self.map_url = MapServer(self.engine, cfg.map_port), ""
@@ -102,6 +108,10 @@ class MainWindow(QMainWindow):
         self.stimer = QTimer(self)
         self.stimer.timeout.connect(self._refresh_status)
         self.stimer.start(500)
+        self.ctimer = QTimer(self)                    # old alert audio: now and every hour
+        self.ctimer.timeout.connect(self._cleanup_clips)
+        self.ctimer.start(3600 * 1000)
+        QTimer.singleShot(15000, self._cleanup_clips)
         self._refresh_status()
 
     # ================================================================ startup sequence
@@ -230,7 +240,8 @@ class MainWindow(QMainWindow):
 
     def _apply_details(self):
         """Show / hide / refresh the standby 'EAS DETAILS CHANNEL' screen."""
-        if getattr(self.cfg, "details_channel", False):
+        transparent = cgen.ALIASES.get(self.cfg.cgen_style, self.cfg.cgen_style) in ("deercrawl", "crawl")
+        if getattr(self.cfg, "details_channel", False) and not transparent:     # a see-through crawl has no idle screen
             if self.details_win is None:
                 self.details_win = cgen.DetailsScreen(self._details_texts(), self.cfg.cgen_style)
             self.details_win.texts = self._details_texts()
@@ -328,6 +339,9 @@ class MainWindow(QMainWindow):
     def _ean_begin(self, rec, delay):
         """The EAN alert itself is over (its EOM has played): the program audio stays off, the screen stays up,
         and the station announcement repeats until the EAT (or an attack warning, or the time limit)."""
+        if ean_mod.is_fake(self.cfg, rec.alert):
+            self._ean_fake(rec, delay)
+            return
         self.ean_active = True
         self._ean_tok += 1
         tok = self._ean_tok
@@ -337,6 +351,52 @@ class MainWindow(QMainWindow):
             self._show(rec, self._ean_cap())
         self._log(f"National emergency: waiting for the EAT (announcement repeats, up to {self.cfg.ean_max_minutes} min)")
         QTimer.singleShot(int(delay * 1000), lambda: self._ean_cycle(tok, time.time() + self._ean_cap()))
+
+    def _really_rec(self, rec):
+        """The 'Really?' screen that replaces the national emergency once the voice has realised it is fake."""
+        from endec.easdata import EasData
+        title = (str(self.cfg.ean_fake_screen).strip() or "REALLY?")
+        org = (rec.alert.org or "").upper()
+        crawl = (f"WAIT A MINUTE - THE ORIGINATOR IS {org or 'NOT PEP'}, NOT THE PRIMARY ENTRY POINT SYSTEM. "
+                 f"THERE IS NO NATIONAL EMERGENCY. THIS WAS A FALSE ALARM. PLEASE CARRY ON.")
+        return dataclasses.replace(rec, title=title, is_national=False, level="advisory", color=EasData.COLORS["adv"],
+                                   text=crawl, text_classic=crawl, paras=[title], extra=[crawl], message=crawl,
+                                   voice_text=crawl, areas=["NO EMERGENCY"], end_local="", end24="",
+                                   alert=dataclasses.replace(rec.alert, eee="ADR", fips=[], area="", ugc=[], polygons=[]))
+
+    def _ean_fake(self, rec, delay):
+        """An EAN that did not come from PEP: the normal sequence has played; now the voice realises it is fake,
+        the screen switches from national emergency to 'Really?', and everything goes back to normal."""
+        self._ean_tok += 1
+        tok = self._ean_tok
+        self.ean_active = True                          # the program audio stays off through the reveal
+        ean = self.engine.ean
+        ean.fake_org = rec.alert.org
+        path, secs = ean.wav("fake")
+        if not path:
+            secs = 4.0
+        tail = max(1, int(self.cfg.screen_tail_seconds)) + 3
+        self.audio_until = self.busy_until = time.time() + delay + secs + 1.0
+        self._log(f"National emergency: the originator is {rec.alert.org}, not PEP - this EAN is fake")
+
+        def reveal():
+            if tok != self._ean_tok:
+                return
+            if path:
+                play_wav(path)
+            if self.cfg.auto_cgen:
+                self._show(self._really_rec(rec), int(secs + tail))
+            QTimer.singleShot(int((secs + 0.5) * 1000), done)
+
+        def done():
+            if tok != self._ean_tok:
+                return
+            self.ean_active = False
+            self.audio_until = time.time() + 1.0
+            self.busy_until = time.time() + tail
+            self._log("Fake EAN dealt with - back to normal")
+            self._dispatch()
+        QTimer.singleShot(int(delay * 1000), reveal)
 
     def _ean_cycle(self, tok, until):
         if not self.ean_active or tok != self._ean_tok:
@@ -423,8 +483,10 @@ class MainWindow(QMainWindow):
                     rec.wav, rec.seconds = got
                     plays = plays or rec.action != "silent"
                     dur = int(rec.seconds) + max(1, int(self.cfg.screen_tail_seconds))
+            fake = ean_mod.is_fake(self.cfg, rec.alert)
             if eee == "EAN":
-                dur = max(dur, self._ean_cap())
+                if not fake:                                  # a fake EAN is exposed right after its own EOM
+                    dur = max(dur, self._ean_cap())
                 self.ean_active = True
                 self._ean_tok += 1
             self.audio_until = time.time() + gap + 1.0 if eee in ("EAN", "EAT") else 0.0   # music stays off through the pause
@@ -448,8 +510,8 @@ class MainWindow(QMainWindow):
                     if loop_attack:                         # attack warning during the emergency: repeat it after its EOM
                         QTimer.singleShot(int(((rec.seconds if plays else 0) + 3.0) * 1000),
                                           lambda tk=tok: tk == self._tok and self._attack_begin(rec, 1.0))
-                    if eee == "EAN" and plays:              # alert (not live) finished: now wait for the EAT
-                        QTimer.singleShot(int((rec.seconds + 3.0) * 1000),
+                    if eee == "EAN" and (plays or fake):    # alert (not live) finished: now wait for the EAT (or expose a fake)
+                        QTimer.singleShot(int(((rec.seconds if plays else 0) + 3.0) * 1000),
                                           lambda tk=tok: tk == self._tok and self._ean_begin(rec, 1.0))
                 except Exception as e:
                     self.busy_until = self.audio_until = 0.0
@@ -534,6 +596,14 @@ class MainWindow(QMainWindow):
         v.addWidget(self.logbox, 3)
         return w
 
+    def _cleanup_clips(self):
+        try:
+            from endec import cleanup
+            c = self.engine.cfg
+            cleanup.prune(c.out_dir, c.clip_keep_days, c.clip_keep_mb, keep=("ean_",), log=print)
+        except Exception as e:
+            print("Cleanup error:", e)
+
     def _refresh_status(self):
         e, ip, now = self.engine, self.engine.ipaws, time.time()
         col = STATE_COLORS.get(ip["state"], "#95a5a6")
@@ -566,6 +636,49 @@ class MainWindow(QMainWindow):
         self.status_lbl.setText("<br>".join(lines))
         self.sb_label.setText(f"IPAWS: {ip['state']} · next poll {nxt}   |   Audio: {n_listen}/{n_audio} listening   "
                               f"|   Watching {watch}   |   {len(self.records)} alert(s)")
+
+    def _check_updates(self, manual=False):
+        """Ask GitHub for the latest release in a background thread; the answer comes back on update_found."""
+        if not manual and not getattr(self.cfg, "update_check", True):
+            return
+        repo = (getattr(self.cfg, "update_repo", "") or "").strip()
+
+        def run():
+            from endec import updater
+            try:
+                newer, tag, url, notes = updater.check(repo)
+            except Exception as e:
+                if manual:
+                    self.update_found.emit("", str(e), "", True)
+                return
+            if newer or manual:
+                self.update_found.emit(tag if newer else "=", url, notes, manual)
+        if not repo:
+            if manual:
+                self.update_found.emit("", "Set 'Update repo' (owner/name) in Config > General first.", "", True)
+            return
+        threading.Thread(target=run, daemon=True).start()
+
+    def _on_update(self, tag, url, notes, manual):
+        from endec import updater
+        if tag == "":                                          # manual check failed
+            QMessageBox.information(self, "Update check", "Could not check for updates:\n" + url)
+        elif tag == "=":                                       # manual check, already current
+            QMessageBox.information(self, "Update check", f"You are up to date (version {updater.VERSION}).")
+        else:
+            self._log(f"A new DeerDec release is available: {tag} (you have {updater.VERSION})  {url}")
+            box = QMessageBox(self)
+            box.setWindowTitle("DeerDec update")
+            box.setText(f"DeerDec {tag} is available. You have {updater.VERSION}.")
+            if notes:
+                box.setInformativeText(notes)
+            b = box.addButton("Open release page", QMessageBox.AcceptRole)
+            box.addButton("Later", QMessageBox.RejectRole)
+            box.exec()
+            if box.clickedButton() is b:
+                from PySide6.QtCore import QUrl
+                from PySide6.QtGui import QDesktopServices
+                QDesktopServices.openUrl(QUrl(url))
 
     def _log(self, s):
         self.logbox.appendPlainText(s)
@@ -663,6 +776,8 @@ class MainWindow(QMainWindow):
             ("auto_start", "bool", "Start IPAWS polling and audio monitors when DeerDec opens", None, ""),
             ("boot_screen", "bool", "Show the startup sequence", None, ""),
                         ("easdata_path", "text", "EASData.json path", None, "Event names and colors."),
+            ("update_check", "bool", "Check GitHub for a new release when DeerDec starts (Ctrl+Shift+U checks now)", None, ""),
+            ("update_repo", "text", "Update repo (owner/name)", None, "For example yourname/deerdec-lite. Releases need a tag like v1.0.1."),
         ]),
         ("Local area", [
             ("station_name", "text", "Station call name (spoken)", None,
@@ -698,11 +813,24 @@ class MainWindow(QMainWindow):
             ("audio_output", "outdevice", "Speaker / output device", None,
              "Where alerts and the live relay play. Applies when you save."),
             ("attn_seconds", "int", "Attention tone length (seconds)", (3, 30), "For tones DeerDec generates."),
+            ("clip_keep_days", "int", "Delete saved alert audio older than (days, 0 = never)", (0, 3650),
+             "Cleans the alerts folder (generated alerts and recordings of alerts heard). Checked at start and every hour."),
+            ("clip_keep_mb", "int", "...and keep that folder under (MB, 0 = no limit)", (0, 100000),
+             "The oldest clips go first."),
+            ("skip_empty_messages", "bool", "Skip empty messages", None,
+             "Administrative, AMBER and similar alerts pulled from a feed that carry no message at all (no audio, no text, "
+             "nothing to borrow) are skipped instead of reading only the standard line."),
             ("auto_play", "bool", "Play alert audio automatically", None, ""),
             ("use_cap_audio", "bool", "Use the audio supplied with IPAWS alerts", None, "Otherwise a generated voice is used."),
         ]),
         ("Screen", [
             ("auto_cgen", "bool", "Show the alert screen automatically", None, ""),
+            ("alert_fade_ms", "int", "Fade between the Details Channel and the alert (ms, 0 = off)", (0, 3000),
+             "The alert screen fades in over the Details Channel and fades back out to it."),
+            ("crawl_speed", "int", "Crawl speed (%)", (20, 500),
+             "How fast the text crawls on every alert screen and the slim Crawl strip. 100 = normal, 50 = half speed, 200 = double."),
+            ("crawl_scale", "int", "Crawl / DeerDec Crawl size (%)", (40, 300),
+             "Scales the slim crawl strip and the DeerDec Crawl box (top-left corner). 100 = normal."),
             ("cgen_seconds", "int", "Time on screen for an alert without audio (seconds)", (5, 900), ""),
             ("alert_gap_seconds", "float", "Pause before each alert starts (seconds)", (0.0, 10.0),
              "Gives the ENDEC a moment to breathe before the next alert's tones and audio. 0 = start right away."),
@@ -732,8 +860,25 @@ class MainWindow(QMainWindow):
         ("Voice", [
             ("tts_enabled", "bool", "Generate a voice for alerts that have no audio", None, "Needs pyttsx3."),
             ("tts_include_description", "bool", "Read the alert message too", None, ""),
+            ("tts_engine", "choice", "Voice system", ["Default", "Balabolka", "Speechify"],
+             "Which one speaks. Default = the Windows voice named below (David, Zira...). Balabolka = RealSpeak Tom etc. (needs the Balabolka path below). Speechify = Speechify Tom (needs the Speechify paths below). The paths stay saved when you switch."),
             ("tts_voice", "text", "Voice (part of its name)", None, "For example: David, Zira. Blank = Windows default."),
             ("tts_rate", "int", "Speaking speed", (80, 300), ""),
+            ("tts_command", "text", "Speechify: path to spfy_dumpwav.exe", None,
+             "For the Speechify Tom voice. Example: C:\\Speechify\\bin\\spfy_dumpwav.exe. When this is set, the voice above and the speed are not used. Blank = normal Windows voices."),
+            ("tts_balcon", "text", "Balabolka: path to balcon.exe", None,
+             "For voices Python cannot see (RealSpeak Tom, SAPI 4). Example: C:\\Balabolka\\balcon.exe, or just balcon.exe if you put it in the DeerDec folder. When set, it is used before the Speechify and Windows voices."),
+            ("tts_balcon_args", "text", "Balabolka: extra options (speed / pitch)", None,
+             "-s is speed and -p is pitch, each from -10 to 10, 0 = normal. Example: -s 2   or   -s -1 -p 1. Blank = the voice's own speed."),
+            ("tts_balcon_voice", "text", "Balabolka: exact voice name", None,
+             "Example: ScanSoft Tom_Full_22kHz"),
+            ("tts_balcon_speed", "int", "Balabolka: speaking speed", (-10, 10), "0 = normal. Negative is slower, positive is faster. If the voice glitches, try -1 to -3."),
+            ("tts_balcon_volume", "int", "Balabolka: voice volume", (1, 100), "100 = full. If the voice sounds distorted or crackly, try 70 or 50."),
+            ("tts_balcon_chunk", "int", "Balabolka: longest text piece (characters)", (100, 1200), "Shorter pieces mean more pauses but fewer glitches. 400 is a good start; try 250 if he glitches."),
+            ("tts_python", "text", "32-bit Python for 32-bit voices (e.g. VoiceText Paul)", None,
+             "Path to a 32-bit python.exe with pyttsx3 installed. Example: C:\\Python313-32\\python.exe. Blank = use DeerDec's own Python (64-bit voices only: David, Zira)."),
+            ("tts_server", "text", "Speechify: path to Speechify.exe", None,
+             "Started automatically when it is not already running. Example: C:\\Speechify\\bin\\Speechify.exe"),
         ]),
     ]
 
@@ -992,6 +1137,25 @@ class MainWindow(QMainWindow):
         e.accept()
 
 
+def _force_icon(win):
+    """Windows only: put the DeerDec .ico on the window directly (WM_SETICON), so the taskbar can't fall back to Python's."""
+    try:
+        import ctypes
+        f = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "icon.ico")
+        if not os.path.exists(f):
+            return
+        u = ctypes.windll.user32
+        u.LoadImageW.restype = ctypes.c_void_p
+        u.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p]
+        hwnd = int(win.winId())
+        for kind, size in ((1, 48), (0, 16)):                       # ICON_BIG, ICON_SMALL
+            h = u.LoadImageW(None, f, 1, size, size, 0x10)          # IMAGE_ICON, LR_LOADFROMFILE
+            if h:
+                u.SendMessageW(hwnd, 0x80, kind, h)                 # WM_SETICON
+    except Exception:
+        pass
+
+
 def _to_front(win):
     """Open above other windows (Windows can refuse to steal focus, so pin on top briefly)."""
     win.setWindowFlag(Qt.WindowStaysOnTopHint, True)
@@ -1013,24 +1177,47 @@ def main():
         from PySide6 import QtWebEngineWidgets  # noqa: F401
     except Exception:
         pass
+    try:                                  # own taskbar identity, so Windows shows the DeerDec icon, not Python's
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("DeerDec.EAS.App")
+    except Exception:
+        pass
     app = QApplication(sys.argv)
+    try:
+        from PySide6.QtGui import QIcon
+        _ic = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "icon.png")
+        if os.path.exists(_ic):
+            app.setWindowIcon(QIcon(_ic))
+    except Exception:
+        pass
     app.setQuitOnLastWindowClosed(True)
     cfg = Config.load()
     cgen.configure(cfg)
     audio_out.set_output(cfg.audio_output)
     win = MainWindow(cfg)
+    audio_out.log_cb = win.engine.log
+    try:
+        from PySide6.QtGui import QIcon
+        _ico = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "icon.ico")
+        if os.path.exists(_ico):
+            app.setWindowIcon(QIcon(_ico))
+            win.setWindowIcon(QIcon(_ico))
+    except Exception:
+        pass
     if cfg.boot_screen:
         boot = BootScreen(win.boot_steps())
 
         def done():
             boot.close()
             win.show()
+            _force_icon(win)
             _to_front(win)
         boot.finished.connect(done)
         boot.start()
         app._boot = boot
     else:
         win.show()
+        _force_icon(win)
         _to_front(win)
         if cfg.auto_start:
             win.engine.start()
@@ -1041,6 +1228,16 @@ def _run():
     """Windowless launches (pythonw) have no console, so errors go to deerdec_error.log + a dialog."""
     import os
     import traceback
+    if getattr(sys, "frozen", False):                       # packaged DeerDec.exe
+        if len(sys.argv) > 1 and sys.argv[1] == "--tts-worker":      # the voice helper runs as this same exe
+            from endec import tts_worker
+            tts_worker.main(sys.argv[2:])
+            return
+        os.chdir(os.path.dirname(os.path.abspath(sys.executable)))  # config.json, data, alert_log.json live beside the exe
+        if sys.stdout is None:
+            sys.stdout = open(os.devnull, "w")
+        if sys.stderr is None:
+            sys.stderr = open(os.devnull, "w")
     try:
         main()
     except SystemExit:
@@ -1048,7 +1245,7 @@ def _run():
     except Exception:
         tb = traceback.format_exc()
         try:
-            with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "deerdec_error.log"), "w") as f:
+            with open(os.path.join(os.getcwd(), "deerdec_error.log"), "w") as f:
                 f.write(tb)
             from PySide6.QtWidgets import QApplication, QMessageBox
             QApplication.instance() or QApplication([])

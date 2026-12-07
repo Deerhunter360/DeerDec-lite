@@ -8,6 +8,15 @@ DEFAULT_LABEL = "System default"
 _choice = ""            # saved device description ("" = system default)
 _sink = None
 _buf = None
+log_cb = None           # set by the program: where to say why the chosen speaker could not be used
+
+
+def _say(msg):
+    try:
+        if log_cb:
+            log_cb(msg)
+    except Exception:
+        pass
 tap = None              # the Station (streamer.py), if running: it gets its own copy of every alert sound
 
 
@@ -56,7 +65,7 @@ def using_custom() -> bool:
 
 
 def play_wav_device(path: str, parent=None):
-    """Play a WAV file on the chosen output with QtMultimedia. Returns False if it can't."""
+    """Play a WAV file on the chosen output with QtMultimedia. Returns False if it can't (and says why)."""
     global _sink, _buf
     try:
         from PySide6.QtCore import QBuffer, QByteArray, QIODevice
@@ -65,6 +74,7 @@ def play_wav_device(path: str, parent=None):
             ch, sw, sr = w.getnchannels(), w.getsampwidth(), w.getframerate()
             data = w.readframes(w.getnframes())
         if sw != 2:
+            _say(f"Speaker '{_choice}': the alert is {sw * 8}-bit, only 16-bit can go to a chosen speaker - playing on the Windows default")
             return False
         stop_device()
         fmt = QAudioFormat()
@@ -73,14 +83,25 @@ def play_wav_device(path: str, parent=None):
         fmt.setSampleFormat(QAudioFormat.SampleFormat.Int16)
         dev = pick_output()
         if dev.isNull():
+            _say(f"Speaker '{_choice}': no audio device found - playing on the Windows default")
             return False
+        if _choice and dev.description() != _choice:
+            _say(f"Speaker '{_choice}' is not in Windows' list any more (now: {', '.join(list_outputs()) or 'none'}) - playing on the Windows default. Pick it again in Config.")
+        if not dev.isFormatSupported(fmt):                 # Windows usually converts it anyway, so try; just note it
+            _say(f"Speaker '{dev.description()}' may not accept {sr} Hz / {ch} ch directly - trying anyway")
         _buf = QBuffer()
         _buf.setData(QByteArray(data))
         _buf.open(QIODevice.ReadOnly)
         _sink = QAudioSink(dev, fmt, parent)
         _sink.start(_buf)
+        err = _sink.error()
+        if "NoError" not in str(err) and str(err) not in ("0", ""):    # (enum types differ between Qt versions, so compare by name)
+            _say(f"Speaker '{dev.description()}': Qt audio error {err} - playing on the Windows default")
+            stop_device()
+            return False
         return True
-    except Exception:
+    except Exception as e:
+        _say(f"Speaker '{_choice}': could not use it ({e}) - playing on the Windows default")
         return False
 
 

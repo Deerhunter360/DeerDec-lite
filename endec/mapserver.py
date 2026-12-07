@@ -2,6 +2,7 @@
 you can also open it in any browser (e.g. on the projector machine)."""
 import json
 import os
+import socket
 import threading
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -13,6 +14,7 @@ PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>DeerDec Alert Map</title>
+<link rel="icon" type="image/png" href="/favicon.png">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css">
 <style>
   :root { --bg:#14171c; --panel:#1b1f26; --line:#2c323c; --text:#e6e9ee; --mute:#8d95a3; }
@@ -221,6 +223,26 @@ poll(); setInterval(poll, 10000); setInterval(sweep, 5000);
 """
 
 
+class _Server(ThreadingHTTPServer):
+    """One port for http and https: a connection that starts like a TLS hello (byte 0x16) is wrapped in SSL, anything
+    else stays plain http (the in-app Map tab on this PC uses plain http)."""
+    daemon_threads = True
+    tls = None
+
+    def get_request(self):
+        conn, addr = self.socket.accept()
+        if self.tls is not None:
+            try:
+                conn.settimeout(5)
+                first = conn.recv(1, socket.MSG_PEEK)
+                conn.settimeout(None)
+                if first == b"\x16":
+                    conn = self.tls.wrap_socket(conn, server_side=True, do_handshake_on_connect=False)
+            except Exception:
+                pass
+        return conn, addr
+
+
 class MapServer:
     def __init__(self, engine, port=8765, web=None):
         """web = optional extra routes (the web dashboard); without it only the map is served."""
@@ -260,7 +282,15 @@ class MapServer:
                 try:
                     if outer.web is not None and outer.web.handle_get(self, path, q):
                         return
-                    if path in ("/", "/index.html", "/map", "/map/"):
+                    if path in ("/logo.png", "/favicon.ico", "/favicon.png"):
+                        import os
+                        f = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets", "icon.png")
+                        if os.path.exists(f):
+                            with open(f, "rb") as fh:
+                                self._send(200, fh.read(), "image/png", cache="max-age=3600")
+                        else:
+                            self._send(404, b"", "text/plain")
+                    elif path in ("/", "/index.html", "/map", "/map/"):
                         if self._ok():
                             self._send(200, PAGE.encode("utf-8"), "text/html; charset=utf-8")
                     elif path == "/alerts.json":
@@ -288,19 +318,26 @@ class MapServer:
                     pass
 
         bind = self.web.bind_host() if self.web is not None else "127.0.0.1"
+        tls = self.web.tls_context() if (self.web is not None and hasattr(self.web, "tls_context")) else None
         for port in (self.port, 0):                     # fall back to any free port
             try:
-                self.httpd = ThreadingHTTPServer((bind, port), Handler)
+                self.httpd = _Server((bind, port), Handler)
+                self.httpd.tls = tls
                 break
             except OSError:
                 continue
         if not self.httpd:
             raise OSError("could not start the map server")
-        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}/"
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}/"          # this PC always uses plain http
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
         if bind != "127.0.0.1":
-            self.engine.log(f"Remote access is ON: port {self.httpd.server_address[1]} (password protected, no HTTPS - "
-                            "use Tailscale or a tunnel, not a bare port-forward)")
+            self.engine.log(f"Remote access is ON: port {self.httpd.server_address[1]} (login required, " +
+                            ("HTTPS on: use https://" if tls is not None else "no HTTPS") + ")")
+            try:
+                _l, lan, _on = self.web.addresses(self.httpd.server_address[1])
+                self.engine.log("Web dashboard address: " + "   ".join(lan or [_l]))
+            except Exception:
+                pass
         return self.url
 
     def stop(self):

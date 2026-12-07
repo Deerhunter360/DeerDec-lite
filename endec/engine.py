@@ -82,6 +82,7 @@ class Endec:
         self.events: "queue.Queue" = queue.Queue()
         self.encoder = AfskEncoder()
         self.tts = Tts()
+        self.tts.cfg = cfg                         # tts_command / tts_server
         from .ean import Ean
         self.ean = Ean(self)
         if cfg.tts_enabled:
@@ -364,7 +365,7 @@ class Endec:
                 try:
                     req = urllib.request.Request(f"https://api.weather.gov/zones/{kind}/{u}",
                                                  headers={"User-Agent": "DeerDec/1.0", "Accept": "application/geo+json"})
-                    with urllib.request.urlopen(req, timeout=20) as r:
+                    with urllib.request.urlopen(req, timeout=20, context=__import__('endec.netssl', fromlist=['context']).context()) as r:
                         g = json.loads(r.read()).get("geometry") or {}
                     polys = g.get("coordinates") or []
                     if g.get("type") == "Polygon":
@@ -469,7 +470,7 @@ class Endec:
         if hit and time.time() - hit[0] < 45:
             return hit[1]
         req = urllib.request.Request(url, headers={"User-Agent": "DeerDec/1.0", "Accept": "application/geo+json"})
-        with urllib.request.urlopen(req, timeout=20) as r:
+        with urllib.request.urlopen(req, timeout=20, context=__import__('endec.netssl', fromlist=['context']).context()) as r:
             data = json.loads(r.read())
         if len(cls._nws_cache_t) > 60:
             cls._nws_cache_t.clear()
@@ -798,10 +799,19 @@ class Endec:
 
     def process(self, a: Alert, notify=True, check_dup=True, feed="IPAWS") -> Optional[AlertRecord]:
         hdr = SameHeader.from_alert(a, self.cfg.callsign)
+        sent = self._parse_time(a.sent)                  # the header carries the time the alert was SENT (what the
+        if sent:                                         # original header says), not the time DeerDec built it
+            now = datetime.now(timezone.utc)
+            hdr.issued = min(sent.astimezone(timezone.utc), now).replace(second=0, microsecond=0)
         _l, act, names, _loc = local.match_filters(self.cfg, a.eee, a.org, a.fips)
         if act == "ignore":
             self.log(f"{feed}: {a.eee} ignored by filter '{', '.join(names)}'")
             return None
+        self._borrow_text(a, feed)
+        if self._empty_message(a, hdr):
+            self.log(f"{feed}: {a.eee} skipped - the alert has no message at all (no audio, no text, nothing to borrow), "
+                     f"so there is nothing to say beyond the standard line. Turn this off in Config > Skip empty messages.")
+            return None                                    # before the duplicate check, so a reissue WITH text still plays
         if check_dup:
             issued = self._parse_time(a.sent) or hdr.issued
             first = self._dup_of(hdr, issued, feed)
@@ -809,7 +819,95 @@ class Endec:
                 self.log(f"{feed}: {a.eee} is the same alert already handled from {first} "
                          f"(only the callsign differs) - not played again")
                 return None
+            if abs((hdr.issued - issued).total_seconds()) > (60 if hdr.eee in ("EAN", "EAT") else self.DUP_ISSUE_MIN * 60):
+                # The header DeerDec plays is stamped with the time it is built, not the time the alert was sent.
+                # When the alert is old (slow feed, queue), that is a different time - so also remember the
+                # played one, or the Sage relaying it back looks like a brand-new alert and plays again.
+                self._hdr_log.append(((hdr.eee, tuple(sorted(hdr.fips)), hdr.purge), hdr.issued,
+                                      f"{feed} (own playback)", time.time()))
+        self._text_note(a, hdr, feed)
         return self.build(a, hdr, notify, source=f"Pulled from {feed}" if feed != "IPAWS" else "Pulled from IPAWS CAP")
+
+    def _empty_message(self, a, hdr):
+        """True for a pulled administrative / AMBER-type alert that carries no message: no audio, and no description or
+        instruction beyond the wording DeerDec generates itself. Those say nothing, so they are skipped."""
+        if not getattr(self.cfg, "skip_empty_messages", True) or a.eee not in self.BORROW_CODES:
+            return False
+        if str(a.id).startswith(("manual-", "audio-")) or a.audio_b64 or a.audio_uri:
+            return False
+        text = " ".join(hdr.dasdec_paragraphs()) if self.cfg.cgen_style == "dasdec" else hdr.classic_text()
+        extra = [" ".join(x.split()) for x in (a.description, a.instruction) if x and x.strip()]
+        return not [x for x in extra if not self._restates(x, text, a.eee)]
+
+    BORROW_CODES = {"ADR", "CAE", "LAE"}      # administrative messages, AMBER / SAFE / Silver alerts are reissued and forwarded
+
+    def _borrow_text(self, a, feed):
+        """A forwarded or reissued alert (an ERN relay of a SAFE Alert, say) can arrive in IPAWS with the header and no
+        message, while the original alert - still active, sent earlier - carries the text. Use that text, so the voice
+        and Discord have the message. Only for the codes above, same area, not expired, sent within 8 hours."""
+        try:
+            if a.eee not in self.BORROW_CODES or str(a.id).startswith(("manual-", "audio-")):
+                return
+            if any(x and x.strip() for x in (a.description, a.instruction)):
+                return
+            now = datetime.now(timezone.utc)
+            mine = {str(c).zfill(6) for c in a.fips}
+            same_area = lambda theirs: bool(mine & theirs) or any(
+                x[1:3] == y[1:3] and (x[3:] == "000" or y[3:] == "000") for x in mine for y in theirs)
+            best, best_t = None, None
+            pool = list(self._map_cache.values())
+            cancelled = set()                                  # ids that a later Cancel message points at
+            for x in pool + [a]:
+                if x.msg_type == "Cancel":
+                    cancelled |= {r.split(",")[1] for r in (x.references or "").split() if len(r.split(",")) >= 2}
+            if a.msg_type == "Cancel":
+                return
+            for c in pool:
+                if c.id == a.id or c.eee != a.eee or c.msg_type == "Cancel" or (c.cap_id and c.cap_id in cancelled):
+                    continue                                   # never borrow from a cancelled alert
+                if not any(x and x.strip() for x in (c.description, c.instruction)):
+                    continue
+                if not same_area({str(x).zfill(6) for x in c.fips}):
+                    continue
+                exp, sent = self._parse_time(c.expires), self._parse_time(c.sent)
+                if exp and exp < now:
+                    continue
+                if sent and (now - sent).total_seconds() > 8 * 3600:
+                    continue
+                if best is None or (sent and (best_t is None or sent > best_t)):
+                    best, best_t = c, sent
+            if best:
+                a.description, a.instruction = best.description, best.instruction
+                if not (a.headline or "").strip():
+                    a.headline = best.headline
+                self.log(f"{feed}: {a.eee} came with no message - using the text of the earlier active {best.eee} for the "
+                         f"same area ({(best.sender_name or best.sender or 'unknown sender')[:60]}, sent {self._fmt_time(best.sent)})")
+        except Exception as e:
+            self.log(f"{feed}: could not look for text from an earlier alert: {e}")
+
+    def _text_note(self, a, hdr, feed):
+        """Say in the log WHY a pulled alert has no message of its own, so 'some IPAWS alerts have text, some don't'
+        is explained: the CAP record was empty, only had a headline, or only repeated the generated wording."""
+        try:
+            if str(a.id).startswith(("manual-", "audio-")):
+                return
+            clean = lambda x: " ".join((x or "").split())
+            head, desc, inst = clean(a.headline), clean(a.description), clean(a.instruction)
+            audio = "yes" if (a.audio_b64 or a.audio_uri) else "no"
+            if not (desc or inst):
+                if head:
+                    self.log(f"{feed}: {a.eee} - the CAP record has only a headline ('{head[:80]}'), no description or "
+                             f"instruction, so there is no message text to show (audio attached: {audio})")
+                else:
+                    self.log(f"{feed}: {a.eee} - the CAP record has no headline, description or instruction, so there "
+                             f"is no message text to show (audio attached: {audio})")
+                return
+            text = " ".join(hdr.dasdec_paragraphs()) if self.cfg.cgen_style == "dasdec" else hdr.classic_text()
+            if all(self._restates(x, text, a.eee) for x in (desc, inst) if x):
+                self.log(f"{feed}: {a.eee} - its description only repeats the generated wording, so it is not shown "
+                         f"or read twice")
+        except Exception:
+            pass
 
     def process_decoded(self, raw: str, source: str, notify: bool = True, force: bool = False):
         """A confirmed SAME header heard on an audio source."""
@@ -926,9 +1024,14 @@ class Endec:
         if voice is None and tts:
             if not (a.audio_b64 or a.audio_uri):
                 self.log("The alert has no audio - generating a voice")
+                if not rec.message.strip():
+                    sizes = f"description {len((a.description or '').strip())} characters, instruction {len((a.instruction or '').strip())}, headline {len((a.headline or '').strip())}"
+                    self.log(f"{a.eee}: the CAP record has no message beyond the header ({sizes}) - only the standard line can be read")
+                    if (a.description or a.instruction or "").strip():
+                        self.log(f"{a.eee}: its text just repeats the standard line, so it is not read twice")
         if voice is None and self.cfg.tts_enabled and tts:
             parts = [rec.text] + ([rec.message] if self.cfg.tts_include_description else [])
-            voice_text = " ".join(" ".join(parts).replace("/", " ").split())
+            voice_text = "\n".join(" ".join(x.replace("/", " ").split()) for x in parts if x.strip())   # a line break = a pause
             voice = self.tts.synthesize(voice_text, self.encoder.sr, self.cfg.tts_rate,
                                         self.cfg.tts_voice, self.log)
         codes = {x.strip().upper() for x in str(getattr(self.cfg, "attack_script_codes", "")).split(",") if x.strip()}
@@ -970,6 +1073,8 @@ class Endec:
         self.events.put(("alert", rec))
         return rec
 
+
+
     # ---------------------------------------------------------------- IPAWS loop
     @staticmethod
     def _age_minutes(sent):
@@ -1004,6 +1109,12 @@ class Endec:
             self.log(f"{label} polled: {client.last_total} in feed, {len(new)} new")
         for a in todo:
             self.seen.add(a.id)
+            if a.msg_type in ("Cancel", "NoInfo"):         # a cancellation / an empty record is not an alert to play
+                who = (a.sender or "an alert").strip()
+                self.log(f"{label}: {who} sent a "
+                         f"{'cancellation' if a.msg_type == 'Cancel' else 'record with no alert in it'} "
+                         f"({str(a.id).rsplit('/', 1)[-1]}) - nothing to play")
+                continue
             if not self.matches(a):
                 self.log(f"{label}: skipped {a.eee} ({a.status}) - 'Only Actual alerts' is on")
                 continue

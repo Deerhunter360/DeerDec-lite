@@ -44,9 +44,20 @@ class CapParser:
         return out
 
     def _alert(self, el):
-        info = _child(el, "info")
-        if info is None:
+        infos = [c for c in el if _ln(c.tag) == "info"]
+        if not infos:
+            if _text(el, "msgType") == "Cancel":       # a cancellation has no <info> at all - keep it, so it is never
+                return Alert(                          # mistaken for a new alert, and so the map can drop what it cancels
+                    id=_text(el, "identifier"), cap_id=_text(el, "identifier"), sender=_text(el, "sender"),
+                    sent=_text(el, "sent"), status=_text(el, "status") or "Actual", msg_type="Cancel",
+                    references=_text(el, "references"), eee="")
             return None
+        # IPAWS records can carry several <info> blocks (English / Spanish, or one holding the audio). Use the English
+        # one for the alert itself, but fill gaps (message text, audio) from the others instead of missing them.
+        info = next((i for i in infos if _text(i, "language").lower().startswith("en")), infos[0])
+        others = [i for i in infos if i is not info and (_text(i, "language").lower()[:2] in ("", "en"))]   # never Spanish text
+        def first(name):
+            return next((t for t in (_text(i, name) for i in [info] + others) if t), "")
         params = _pairs(info, "parameter")
         codes, areas, polys, ugcs = [], [], [], []
         for area in info:
@@ -64,12 +75,15 @@ class CapParser:
                         except ValueError:
                             pass
         a_b64 = a_uri = a_mime = ""
-        for res in info:
-            if _ln(res.tag) == "resource":
-                mime, desc = _text(res, "mimeType"), _text(res, "resourceDesc")
-                if mime.lower().startswith("audio") or "audio" in desc.lower() or "eas broadcast" in desc.lower():
-                    a_b64, a_uri, a_mime = _text(res, "derefUri"), _text(res, "uri"), mime
-                    break
+        for blk in [info] + others:
+            for res in blk:
+                if _ln(res.tag) == "resource":
+                    mime, desc = _text(res, "mimeType"), _text(res, "resourceDesc")
+                    if mime.lower().startswith("audio") or "audio" in desc.lower() or "eas broadcast" in desc.lower():
+                        a_b64, a_uri, a_mime = _text(res, "derefUri"), _text(res, "uri"), mime
+                        break
+            if a_b64 or a_uri:
+                break
         return Alert(
             audio_b64=a_b64, audio_uri=a_uri, audio_mime=a_mime,
             ugc=list(dict.fromkeys(ugcs)),
@@ -77,9 +91,9 @@ class CapParser:
             id=_text(el, "identifier"), sender=_text(el, "sender"),
             sent=_text(el, "sent"), status=_text(el, "status"),
             msg_type=_text(el, "msgType"), event=_text(info, "event"),
-            severity=_text(info, "severity"), headline=_text(info, "headline"),
-            description=_text(info, "description"),
-            instruction=_text(info, "instruction"),
+            severity=_text(info, "severity"), headline=first("headline"),
+            description=first("description"),
+            instruction=first("instruction"),
             sender_name=_text(info, "senderName"), expires=_text(info, "expires"),
             area="; ".join(a for a in areas if a),
             fips=list(dict.fromkeys(codes)),
@@ -88,9 +102,14 @@ class CapParser:
         )
 
 
+def _ssl_ctx():
+    from .netssl import context
+    return context()
+
+
 def _get(url, timeout=30):
     req = urllib.request.Request(url, headers=UA)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with urllib.request.urlopen(req, timeout=timeout, context=_ssl_ctx()) as r:
         return r.read()
 
 
@@ -157,14 +176,17 @@ class IpawsClient:
         for link, cats in entries:
             if link in seen:
                 continue
-            alert = None
+            alert, fetched = None, False
             if details:
                 try:
                     found = self.parser.parse(_get(link))
+                    fetched = True
                     alert = found[0] if found else None
                 except Exception as e:
                     self.log(f"IPAWS: could not fetch {link.rsplit('/', 1)[-1]}: {e}")
-            if alert is None:                              # index data only
+            if alert is None and fetched:                  # the record came back but holds no alert: never invent one
+                alert = Alert(msg_type="NoInfo", eee="")   # from the index (that made a phantom 'Administrative Message')
+            if alert is None:                              # index data only (record could not be fetched)
                 ss = cats.get("statefips", "").zfill(2)
                 alert = Alert(sent=cats.get("_updated", ""), status="Actual", event="",
                               eee=cats.get("event", "EAN") or "EAN", org="CIV",

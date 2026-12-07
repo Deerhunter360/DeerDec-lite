@@ -14,9 +14,10 @@ import json
 import math
 import os
 import threading
+import time
 from pathlib import Path
 
-from PySide6.QtCore import QSize, QElapsedTimer, QPointF, QRectF, Qt, QTimer
+from PySide6.QtCore import QSize, QElapsedTimer, QPointF, QRect, QRectF, Qt, QTimer
 from PySide6.QtGui import (QImage, QPixmap, QColor, QFont, QFontDatabase, QFontMetrics, QGuiApplication,
                            QLinearGradient, QPainter, QPen, QPolygonF)
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
@@ -53,7 +54,10 @@ def configure(cfg):
                   windowed=getattr(cfg, "laptop_only", False),
                   bulletin=getattr(cfg, "bulletin_station", "KDEER 12"),
                   corner=getattr(cfg, "callsign", "") or "DEERDEC",
-                  atari_scale=getattr(cfg, "atari_scale", 1.0))
+                  atari_scale=getattr(cfg, "atari_scale", 1.0),
+                  crawl_speed=max(20, min(500, int(getattr(cfg, "crawl_speed", 100)))),
+                  crawl_scale=max(30, min(300, int(getattr(cfg, "crawl_scale", 100)))),
+                  fade_ms=max(0, min(3000, int(getattr(cfg, "alert_fade_ms", 0)))))
     # Classic uses fonts/eas.ttf only; Digital uses the Luxi Mono files only.
     _style["custom"] = _register_font("eas.ttf")
     _style["easycap"] = _register_font("easycap.ttf")      # optional pixel fonts
@@ -93,8 +97,16 @@ def place_on_screen(widget):
         widget._win_mode = False
     screens = QGuiApplication.screens()
     i = _style["screen"]
+    target = screens[i] if 0 <= i < len(screens) else QGuiApplication.primaryScreen()
+    if getattr(widget, "overlay", False):
+        # a small always-on-top box / strip, sized from the monitor and the "crawl size" setting, in a corner of it
+        if widget.isFullScreen():
+            widget.showNormal()
+        widget.setScreen(target)
+        widget.setGeometry(widget.overlay_rect(target.geometry()))
+        widget.show()
+        return
     if 0 <= i < len(screens):
-        target = screens[i]
         if widget.isFullScreen() and widget.screen() is not target:
             widget.showNormal()                       # leave full screen first, or it stays on the old monitor
         widget.setScreen(target)
@@ -171,7 +183,7 @@ class MarqueeLabel(QWidget):
         dt, self._last = now - self._last, now
         st = crawl_strip(self, self._text, self._font, self.fg, self.height())
         period = st.w + self._gap
-        self._offset -= self._speed * 62.5 * dt / 1000.0
+        self._offset -= self._speed * _style.get("crawl_speed", 100) / 100.0 * 62.5 * dt / 1000.0
         if self._offset <= -period:
             self._offset += period
         self.update()
@@ -197,7 +209,39 @@ class _BaseScreen(QWidget):
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
         self.close_timer = QTimer(self)
         self.close_timer.setSingleShot(True)
-        self.close_timer.timeout.connect(self.hide)
+        self.close_timer.timeout.connect(self.fade_out)
+        self._anim = None
+
+    def _fade_ms(self):
+        return 0 if getattr(self, "overlay", False) else int(_style.get("fade_ms", 0))
+
+    def _fade(self, a, b, ms, done=None):
+        from PySide6.QtCore import QPropertyAnimation
+        if self._anim is not None:
+            self._anim.stop()
+        self._anim = QPropertyAnimation(self, b"windowOpacity", self)
+        self._anim.setDuration(ms)
+        self._anim.setStartValue(a)
+        self._anim.setEndValue(b)
+        if done:
+            self._anim.finished.connect(done)
+        self._anim.start()
+
+    def showEvent(self, e):
+        """The alert fades in over the Details Channel (which stays up underneath), instead of popping up."""
+        ms = self._fade_ms()
+        if ms > 0:
+            self.setWindowOpacity(0.0)
+            self._fade(0.0, 1.0, ms)
+        super().showEvent(e)
+
+    def fade_out(self):
+        """...and fades away again, uncovering the Details Channel."""
+        ms = self._fade_ms()
+        if ms <= 0 or not self.isVisible():
+            self.hide()
+            return
+        self._fade(self.windowOpacity(), 0.0, ms, self.hide)
 
     def keyPressEvent(self, e):
         if _switch_keys(self, e):
@@ -210,6 +254,9 @@ class _BaseScreen(QWidget):
 
     def hideEvent(self, e):
         self.close_timer.stop()
+        if self._anim is not None:
+            self._anim.stop()
+        self.setWindowOpacity(1.0)
         e.accept()
 
 
@@ -290,8 +337,8 @@ def _standby_easyplus(p, W, H, texts):
 
 
 # EASyCAP: black surround, a blue panel, the system name across its top (measured from a photo of the unit).
-EASYCAP_STANDBY = {"x0": 0.0545, "x1": 0.944, "y0": 0.237, "y1": 0.859,   # blue panel, fractions of the screen
-                   "text_w": 0.86, "text_y": 0.077,                        # text width / centre, fractions of the panel
+EASYCAP_STANDBY = {"x0": 0.0, "x1": 1.0, "y0": 0.0, "y1": 1.0,   # blue panel = the whole screen, fractions of the screen
+                   "text_w": 0.86, "text_y": 0.12,                        # text width / centre, fractions of the panel
                    "blue": (0, 0, 190), "fg": (236, 236, 236)}
 
 
@@ -528,50 +575,49 @@ CRAWL = {
     "advisory": ("#0b8f2e", "#ffffff"),     # green  - tests / advisories / statements
     "watch":    ("#f2c500", "#000000"),     # yellow - watches
     "alert":    ("#c40000", "#ffffff"),     # red    - warnings / emergencies / alerts
-    "position": "bottom",                   # top | middle | bottom
-    "band_h": 0.16,                         # band height (fraction of screen height)
-    "text_px": 0.085,                       # text size (fraction of screen height)
-    "margin": 0.04,
+    "position": "top",                      # top | middle | bottom
+    "band_h": 0.075,                        # band height (fraction of screen height) - a slim crawl
+    "text_px": 0.048,                       # text size (fraction of screen height)
+    "margin": 0.0,
     "speed": 0.0045,
     "bg": "#000000",
 }
 
 
 class CrawlScreen(_BaseScreen):
-    """Just a crawl. Base for the lookalike CGENs (VDS, Onics, CEMS-1000, ...)."""
+    """Just a slim crawl strip across the TOP of the monitor (nothing else is drawn, the rest of the screen is
+    untouched).  Its size follows the 'crawl size' setting."""
+    overlay = True
 
     def __init__(self):
         super().__init__()
-        self.setStyleSheet(f"background-color: {CRAWL['bg']};")
+        self._sh = 0
         self.lay = QVBoxLayout(self)
         self.lay.setContentsMargins(0, 0, 0, 0)
         self.lay.setSpacing(0)
         self.ticker = MarqueeLabel()
-        self.top, self.bot = QWidget(), QWidget()
-        self.lay.addWidget(self.top)
         self.lay.addWidget(self.ticker)
-        self.lay.addWidget(self.bot)
+        self.lay.addStretch(1)
+
+    def overlay_rect(self, sg):
+        self._sh = sg.height()
+        k = _style["crawl_scale"] / 100.0
+        return QRect(sg.x(), sg.y(), sg.width(), max(24, int(sg.height() * CRAWL["band_h"] * k)))
 
     def _apply(self, level):
-        h = max(self.height(), 480)
+        sh = self._sh or max(self.height(), 480)
         bg, fg = CRAWL.get(level, CRAWL["alert"])
         self.ticker.bg, self.ticker.fg = bg, fg
-        bh = int(h * CRAWL["band_h"])
+        bh = max(24, min(self.height() or 9999, int(sh * CRAWL["band_h"] * _style["crawl_scale"] / 100.0)))
         self.ticker.setFixedHeight(bh)
-        self.ticker.configure(font_px(h * CRAWL["text_px"], True, family=_style["custom"] or _style["family"]),
-                              h * CRAWL["speed"], h * 0.2)
-        m, pos = int(h * CRAWL["margin"]), CRAWL["position"]
-        self.lay.setStretch(0, 0 if pos == "top" else 1)       # space above the band
-        self.lay.setStretch(2, 0 if pos == "bottom" else 1)    # space below the band
-        self.top.setMinimumHeight(m if pos == "top" else 0)
-        self.bot.setMinimumHeight(m if pos == "bottom" else 0)
+        self.ticker.configure(font_px(bh * 0.62, True, family=_style["custom"] or _style["family"]),
+                              sh * CRAWL["speed"], bh * 2)
 
     def show_record(self, rec, seconds=None):
         place_on_screen(self)
         self._apply(rec.level)
         self.ticker.setText(f"{rec.text_classic or rec.text}     ")
         self.raise_()
-        self.activateWindow()
         self.close_timer.start(int(seconds or _style["seconds"]) * 1000)
 
 
@@ -710,6 +756,7 @@ def draw_crawl(p, text, rect, font, color, speed, ms, shadow=None):
     """Right-to-left crawl; position comes from elapsed time, so speed is steady."""
     st = crawl_strip(p, text, font, color, rect.height(), shadow)
     period = st.w + int(rect.height() * 2)
+    speed *= _style.get("crawl_speed", 100) / 100.0
     base = rect.right() - (ms / 1000.0 * speed) % period
     p.save()
     p.setClipRect(rect)
@@ -1242,14 +1289,32 @@ def _deer_lines(text, px, W, fam=("Arial", "Liberation Sans", "Helvetica")):
     return wrap_px(text, QFontMetrics(mkfont(list(fam), px, True)), W)
 
 
+_LOGO = {}
+
+
+def _logo_pixmap():
+    """assets/icon.png (the DeerDec emblem), or None if it is missing."""
+    if "pm" not in _LOGO:
+        import os
+        f = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets", "icon.png")
+        pm = QPixmap(f) if os.path.exists(f) else None
+        _LOGO["pm"] = pm if pm is not None and not pm.isNull() else None
+    return _LOGO["pm"]
+
+
 def _standby_deerdec(p, W, H, texts):
     _deer_bg(p, W, H)
     p.setFont(mkfont(["Arial", "Liberation Sans", "Helvetica"], H * 0.085, True, spacing=115))
     p.setPen(QColor(*DEER["fg"]))
-    text_c(p, "DETAILS CHANNEL", H * 0.40, H * 0.12, W)
+    logo = _logo_pixmap()
+    if logo is not None:
+        side = int(H * 0.42)
+        p.drawPixmap((W - side) // 2, int(H * 0.10), logo.scaled(side, side, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+    text_c(p, "DETAILS CHANNEL", H * 0.66, H * 0.12, W)
 
 
 STANDBY["deerdec"] = _standby_deerdec
+STANDBY["deercrawl"] = _standby_crawl                # idle: plain black, nothing to key out
 
 
 # ---- the alert-area map on the DeerDec slide: the polygon if there is one, else the affected counties / state,
@@ -1317,8 +1382,23 @@ def _terr_features(have):
 def _load_counties():
     try:
         path = os.path.join("data", "counties.json")
+        if not os.path.exists(path) or os.path.getsize(path) < 100000:
+            try:                                             # first run (e.g. DeerDec Lite): fetch the county outlines once
+                import urllib.request
+                req = urllib.request.Request(
+                    "https://raw.githubusercontent.com/plotly/datasets/master/geojson-counties-fips.json",
+                    headers={"User-Agent": "DeerDec/1.0"})
+                with urllib.request.urlopen(req, timeout=60, context=__import__('endec.netssl', fromlist=['context']).context()) as r:
+                    body = r.read()
+                os.makedirs("data", exist_ok=True)
+                with open(path + ".part", "wb") as fh:
+                    fh.write(body)
+                os.replace(path + ".part", path)
+            except Exception:
+                pass
         if not os.path.exists(path):
             _COUNTIES["failed"] = True
+            _COUNTIES["failed_at"] = time.time()
             _COUNTIES["data"] = _terr_features({})           # no county file yet: the islands still work
             return
         with open(path, "r", encoding="utf-8") as fh:
@@ -1343,11 +1423,14 @@ def _load_counties():
         _COUNTIES["data"] = out
     except Exception:
         _COUNTIES["failed"] = True
+        _COUNTIES["failed_at"] = time.time()
     finally:
         _COUNTIES["loading"] = False
 
 
 def _counties():
+    if _COUNTIES["failed"] and time.time() - _COUNTIES.get("failed_at", 0) > 300:       # try the download again later
+        _COUNTIES.update(failed=False, data=None)
     if _COUNTIES["data"] is None and not _COUNTIES["loading"] and not _COUNTIES["failed"]:
         _COUNTIES["loading"] = True
         threading.Thread(target=_load_counties, daemon=True).start()
@@ -1369,7 +1452,7 @@ def _deer_area(rec):
     return rings, fips, whole
 
 
-def _deer_map_pixmap(rec, w, h, col):
+def _deer_map_pixmap(rec, w, h, col, look=None):
     rings, fips, whole = _deer_area(rec)
     data = _counties()
     ids = set()
@@ -1416,7 +1499,8 @@ def _deer_map_pixmap(rec, w, h, col):
         return QPointF(w / 2 + (lx(q[0]) - cx) * kx * sc, h / 2 - (q[1] - cy) * sc)
 
     pm = QPixmap(w, h)
-    pm.fill(QColor(8, 22, 20))
+    wb = look == "crawl"                                # the crawl box: black map, grey counties, bright alert counties
+    pm.fill(QColor(0, 0, 0) if wb else QColor(8, 22, 20))
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing, True)
     vx0, vx1 = cx - w / 2 / (kx * sc), cx + w / 2 / (kx * sc)
@@ -1431,8 +1515,12 @@ def _deer_map_pixmap(rec, w, h, col):
             if b[2] < vx0 or b[0] > vx1 or b[3] < vy0 or b[1] > vy1:
                 continue
             mark = whole or k in ids
-            p.setPen(QPen(QColor(*col) if mark and not whole else QColor(58, 94, 78), 2 if mark and not whole else 1))
-            p.setBrush(hl if mark else QColor(20, 46, 38))
+            if wb:
+                p.setPen(QPen(QColor(40, 40, 40), 1))
+                p.setBrush(QColor(*col) if mark else QColor(150, 150, 150))
+            else:
+                p.setPen(QPen(QColor(*col) if mark and not whole else QColor(58, 94, 78), 2 if mark and not whole else 1))
+                p.setBrush(hl if mark else QColor(20, 46, 38))
             for r in ft["rings"]:
                 p.drawPolygon(QPolygonF([pt(q) for q in r]))
     if rings:
@@ -1443,7 +1531,7 @@ def _deer_map_pixmap(rec, w, h, col):
         for r in rings:
             p.drawPolygon(QPolygonF([pt(q) for q in r]))
     p.setBrush(Qt.NoBrush)
-    p.setPen(QPen(QColor(90, 130, 110), 2))
+    p.setPen(QPen(QColor(235, 235, 235) if wb else QColor(90, 130, 110), 2))
     p.drawRect(1, 1, w - 2, h - 2)
     p.end()
     return pm
@@ -1588,6 +1676,94 @@ class DeerDecScreen(PaintScreen):
 
 # ------------------------------------------------------------------ registry
 # key -> (menu label, factory(page_seconds)).  New CGEN look = add a line here.
+FLOOD_CODES = {"FFW", "FFA", "FFS", "FLW", "FLA", "FLS"}
+
+
+class DeerCrawlScreen(DeerDecScreen):
+    """DeerDec Crawl (after a local-TV alert box): a small stack in the TOP-LEFT corner of the monitor - a light crawl
+    bar, the map of the alert area, a colored bar naming the alert, and a black bar with the county.  The window is
+    only as big as the box, so nothing else on the screen is covered; 'crawl size' in Config scales it."""
+    overlay = True
+
+    def overlay_rect(self, sg):
+        k = _style["crawl_scale"] / 100.0
+        bw = max(160, int(sg.width() * 0.19 * k))
+        return QRect(sg.x() + int(sg.width() * 0.01), sg.y() + int(sg.height() * 0.015), bw, int(bw * 0.92) + 2)
+
+    def build_pages(self, W, H):
+        return [("crawl", None)]
+
+    def draw(self, p, W, H, page, ms):
+        r = self.rec
+        kind = _bulletin_kind(r)
+        col = BULLETIN["event"].get(kind, BULLETIN["event"]["alert"])
+        code = (getattr(r.alert, "eee", "") or "").upper()
+        hl = (60, 200, 70) if code in FLOOD_CODES else col          # flood alerts light their counties green
+        fam = ["Arial", "Liberation Sans", "Helvetica"]
+        bw = float(min(W, H / 0.92))                               # the window is exactly the box: fill it
+        x0, y = 0.0, 0.0
+        # ---- 1. the small crawl bar
+        ch = bw * 0.11
+        bar = QRectF(x0, y, bw, ch)
+        p.fillRect(bar, QColor(224, 224, 224))
+        p.setPen(QPen(QColor(255, 255, 255), 1))
+        p.drawRect(bar)
+        msg = self._message()
+        text = " ".join(((r.text_classic or r.text) + ("   ...   " + msg if msg else "")).split()).upper() + "      "
+        draw_crawl(p, text, bar.adjusted(2, 0, -2, 0), mkfont(fam, ch * 0.66, True), "#444444", bw * 0.35, ms)
+        y += ch + 2
+        # ---- 2. the map of the alert area
+        mw, mh = int(bw), int(bw * 0.58)
+        key = (mw, mh, getattr(self, "_shape_sig", None), tuple(hl))
+        if getattr(self, "_map_key", None) != key or getattr(self, "_map", None) is None:
+            self._map_key = key
+            self._map = _deer_map_pixmap(r, mw, mh, hl, look="crawl")
+        if self._map is not None:
+            p.drawPixmap(int(x0), int(y), self._map)
+        else:
+            p.fillRect(QRectF(x0, y, mw, mh), QColor(0, 0, 0))
+            p.setPen(QPen(QColor(235, 235, 235), 2))
+            p.drawRect(QRectF(x0, y, mw, mh))
+            p.setFont(mkfont(fam, mh * 0.1, True, spacing=115))
+            p.setPen(QColor(*DEER["dim"]))
+            loading = _COUNTIES["loading"] or (_COUNTIES["data"] is None and not _COUNTIES["failed"])
+            p.drawText(QRectF(x0, y, mw, mh), Qt.AlignCenter, "LOADING MAP..." if loading else "MAP UNAVAILABLE")
+        y += mh
+        # ---- 3. the bar that says what the alert is (colored), 4. the black bar with the county
+        lh, nh = bw * 0.125, bw * 0.105
+        lab = QRectF(x0, y, bw, lh)
+        p.fillRect(lab, QColor(*col))
+        title = r.title.upper()
+        px = lh * 0.62
+        px *= min(1.0, (bw * 0.94) / max(1, QFontMetrics(mkfont(fam, px, True)).horizontalAdvance(title)))
+        p.setFont(mkfont(fam, px, True))
+        p.setPen(QColor("black" if kind == "watch" else "white"))
+        p.drawText(lab, Qt.AlignCenter, title)
+        y += lh
+        nm = QRectF(x0, y, bw, nh)
+        p.fillRect(nm, QColor(0, 0, 0))
+        names = [a.upper() for a in r.areas] or ["AREA NOT SPECIFIED"]
+        hold, move = 3000, 450                                      # one county at a time: hold 3 s, then slide to the next
+        n = len(names)
+        k, t = int(ms // hold) % n, ms % hold
+        slide = 0.0
+        if n > 1 and t > hold - move:
+            slide = (t - (hold - move)) / move
+            slide = slide * slide * (3 - 2 * slide)                  # ease in/out
+        px = nh * 0.62
+        p.save()
+        p.setClipRect(nm)
+        for idx, off in ((k, -slide), ((k + 1) % n, 1.0 - slide)):
+            if idx != k and slide <= 0.0:
+                continue                                            # the next name only shows while sliding in
+            txt = names[idx]
+            fpx = px * min(1.0, (bw * 0.94) / max(1, QFontMetrics(mkfont(fam, px, True)).horizontalAdvance(txt)))
+            p.setFont(mkfont(fam, fpx, True))
+            p.setPen(QColor(255, 255, 255))
+            p.drawText(QRectF(nm.x(), nm.y() + off * nh, bw, nh), Qt.AlignCenter, txt)
+        p.restore()
+
+
 STYLES = {
     "easyplus": ("EASyPLUS", lambda ps: EasyPlusScreen()),
     "dasdec": ("DASDEC-II", lambda ps: DasdecScreen(ps)),
@@ -1599,6 +1775,7 @@ STYLES = {
     "atari800": ("Atari 800XL", lambda ps: Atari800Screen(ps)),
     "deerdec": ("DeerDec", lambda ps: DeerDecScreen(ps)),
     "bulletin": ("Weather Bulletin (fictional)", lambda ps: BulletinScreen(ps)),
+    "deercrawl": ("DeerDec Crawl (map + crawl)", lambda ps: DeerCrawlScreen(ps)),
     "crawl": ("Crawl (color bands)", lambda ps: CrawlScreen()),
 }
 ALIASES = {"classic": "easyplus", "digital": "dasdec"}

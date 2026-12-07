@@ -1,0 +1,112 @@
+{
+  "station_name": "Clarksburg, West Virginia",
+  "callsign": "W X J 85",
+  "frequency": "162.55",
+  "intro": "This is the DeerNWR weather radio simulator for station {callsign}, {station}, on {frequency} megahertz.",
+  "same_callsign": "KRLX/NWS",
+  "same_codes": [
+    "054001",
+    "054017",
+    "054033",
+    "054041",
+    "054049",
+    "054077",
+    "054083",
+    "054085",
+    "054091",
+    "054095",
+    "054097",
+    "054103"
+  ],
+  "places": [
+    {
+      "name": "Clarksburg",
+      "lat": 39.2806,
+      "lon": -80.3445,
+      "conditions": true
+    },
+    {
+      "name": "Fairmont",
+      "lat": 39.4851,
+      "lon": -80.1426,
+      "conditions": true
+    },
+    {
+      "name": "Elkins",
+      "lat": 38.9262,
+      "lon": -79.8467,
+      "conditions": true
+    },
+    {
+      "name": "Weston",
+      "lat": 39.0384,
+      "lon": -80.467,
+      "conditions": false
+    },
+    {
+      "name": "Buckhannon",
+      "lat": 38.9984,
+      "lon": -80.2323,
+      "conditions": false
+    },
+    {
+      "name": "Philippi",
+      "lat": 39.1534,
+      "lon": -80.042,
+      "conditions": false
+    },
+    {
+      "name": "Grafton",
+      "lat": 39.3412,
+      "lon": -80.0159,
+      "conditions": false
+    },
+    {
+      "name": "Kingwood",
+      "lat": 39.4701,
+      "lon": -79.684,
+      "conditions": false
+    },
+    {
+      "name": "Middlebourne",
+      "lat": 39.4946,
+      "lon": -80.8987,
+      "conditions": false
+    },
+    {
+      "name": "New Martinsville",
+      "lat": 39.6445,
+      "lon": -80.8579,
+      "conditions": false
+    },
+    {
+      "name": "West Union",
+      "lat": 39.2967,
+      "lon": -80.7743,
+      "conditions": false
+    },
+    {
+      "name": "Harrisville",
+      "lat": 39.2073,
+      "lon": -81.042,
+      "conditions": false
+    }
+  ],
+  "forecast_periods": 3,
+  "voice": "Paul",
+  "rate": 150,
+  "tone_seconds": 8,
+  "update_minutes": 15,
+  "alert_poll_seconds": 30,
+  "local_audio": true,
+  "audio_device": "",
+  "icecast": {
+    "host": "",
+    "port": 8000,
+    "mount": "wxj85",
+    "user": "source",
+    "password": "",
+    "kbps": 64,
+    "name": "WXJ85 Clarksburg (DeerNWR simulator)"
+  }
+}

@@ -89,7 +89,7 @@ class SameHeader:
         if self.raw:
             return self.raw
         return (f"ZCZC-{self.org}-{self.eee}-{'-'.join(self.fips)}"
-                f"+{self.purge}-{self.issued.strftime('%j%H%M')}-{self.call8}-")
+                f"+{self.purge}-{self.issued.strftime('%j%H%M')}-{self.call8.ljust(8)}-")     # the station ID field is exactly 8 characters (hardware ENDECs like the Sage reject short ones)
 
     def end_local(self) -> datetime:
         return (self.issued + timedelta(hours=int(self.purge[:2]),
@@ -253,10 +253,10 @@ class AfskEncoder:
                 for i in range(int(self.sr * sec))]
 
     def render(self, header: str, path: str, attn_sec: float = 8.0,
-               voice: Optional[List[float]] = None) -> str:
+               voice: Optional[List[float]] = None, lead: float = 1.0) -> str:
         burst = self._afsk(b"\xAB" * 16 + header.encode("ascii"))
         eom = self._afsk(b"\xAB" * 16 + b"NNNN")
-        s = []
+        s = self._silence(lead)                      # quiet lead-in: lets a hardware input settle so the first burst is not lost
         for _ in range(3):
             s += burst + self._silence(1)
         if attn_sec > 0:

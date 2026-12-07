@@ -43,8 +43,16 @@ class Config:
                           "television tuned to this station for official instructions. Repeat: this is not a drill. Take shelter now.")
     ean_repeat_seconds: int = 6           # EAN: pause between repeats of the station announcement
     ean_attack_codes: str = "CDW,NUW,RHW"  # these alerts end the EAN wait (an attack warning)
+    ean_fake_on: bool = True              # joke: an EAN whose originator is not PEP is exposed as a fake after the normal sequence
+    ean_fake_screen: str = "REALLY?"      # what the screen says once the voice has realised it is fake
+    ean_fake_script: str = ("Wait a minute. The originator of this message is {originator}, not the Primary Entry Point "
+                            "system. False alarm. There is no national emergency. Some moron must have thought using the "
+                            "E A N code would be funny. Really? What a waste of time. Please disregard the previous "
+                            "announcement and carry on.")
     attn_seconds: int = 8
     out_dir: str = "alerts"
+    clip_keep_days: int = 14
+    clip_keep_mb: int = 0
     easdata_path: str = "EASData.json"
     # --- inputs (Sources tab)
     sources: List[dict] = field(default_factory=lambda: [
@@ -65,11 +73,17 @@ class Config:
     boot_screen: bool = True           # show the DeerDec startup sequence
     # --- CGEN screen
     auto_cgen: bool = True
+    skip_empty_messages: bool = True      # skip pulled administrative / AMBER-type alerts that arrive with no message at all
     auto_play: bool = True             # play alert audio automatically
     use_cap_audio: bool = True         # use the audio inside the IPAWS alert when it has some
     cfg_version: int = 4
     cgen_seconds: int = 60
     ean_max_minutes: int = 120            # longest a national emergency (EAN) may stay on air with no EOM heard
+    update_check: bool = True             # look for a newer release on GitHub when DeerDec starts
+    update_repo: str = ""                 # owner/name of the GitHub repo that publishes releases
+    alert_fade_ms: int = 0               # alert screen fades in / out over the Details Channel (0 = cut instantly)
+    crawl_speed: int = 100                # how fast every crawl / ticker scrolls, in percent (100 = normal)
+    crawl_scale: int = 100                # size of the Crawl / DeerDec Crawl overlays, in percent
     alert_gap_seconds: float = 2.0        # pause before a queued / recorded alert starts, so the ENDEC can breathe
     screen_tail_seconds: int = 5          # screen stays this long after the alert audio ends
     cgen_style: str = "dasdec"         # see cgen.STYLES
@@ -88,6 +102,16 @@ class Config:
     tts_enabled: bool = True
     tts_rate: int = 165
     tts_voice: str = ""
+    tts_engine: str = "Default"           # Default (Windows voices) / Balabolka / Speechify - which voice system speaks
+    tts_command: str = ""                 # Speechify: full path to spfy_dumpwav.exe (blank = normal Windows voices)
+    tts_python: str = ""                  # path to a 32-bit python.exe, for 32-bit Windows voices (VoiceText Paul, etc.)
+    tts_balcon: str = ""                  # Balabolka: path to balcon.exe (or balabolka.exe) for SAPI 4 / 32-bit voices such as RealSpeak Tom
+    tts_balcon_args: str = ""             # extra Balabolka options, e.g. "-s 2 -p 0" (speed -10..10, pitch -10..10)
+    tts_balcon_speed: int = 0             # -10 (slowest) .. 10 (fastest); 0 = the voice's normal speed
+    tts_balcon_volume: int = 100          # 1..100: lower it if the voice distorts (too loud for the voice itself)
+    tts_balcon_chunk: int = 400           # longest piece of text sent to the voice at once (shorter = fewer glitches)
+    tts_balcon_voice: str = ""            # exact voice name, e.g. ScanSoft Tom_Full_22kHz
+    tts_server: str = ""                  # Speechify: full path to Speechify.exe (started automatically when it is not running)
     tts_include_description: bool = True
 
     @classmethod
@@ -105,6 +129,8 @@ class Config:
                     cfg.sources.insert(1, {"name": "Global EAS (local CAP)", "kind": "ipaws", "enabled": True,
                                 "target": "https://alerts.globaleas.org/IPAWSOPEN_EAS_SERVICE/rest/feed"})
                 cfg.cfg_version = 4
+            if "tts_engine" not in data:         # older configs: keep whatever voice they were already using
+                cfg.tts_engine = "Balabolka" if cfg.tts_balcon.strip() else ("Speechify" if cfg.tts_command.strip() else "Default")
             cfg.sources = [x for x in cfg.sources if x.get("kind") == "ipaws"]   # Lite: CAP feeds only
             cfg.watch_fips = []                  # no area filter any more (old configs may still hold one)
         except Exception:

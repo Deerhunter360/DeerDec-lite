@@ -7,7 +7,7 @@ sh.CurrentDirectory = here
 ok = False
 ' Ask cmd.exe whether each Python command works (exit code 0), then start the first one that does.
 ' Window style 0 = hidden, so no console shows.
-cmds = Array("py", "python", "pyw", "pythonw")
+cmds = Array("pythonw", "pyw", "py", "python")
 On Error Resume Next
 For Each c In cmds
   If Not ok Then

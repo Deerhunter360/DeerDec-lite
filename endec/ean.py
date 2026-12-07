@@ -18,6 +18,23 @@ MESSAGE = ("This is an Emergency Action Notification requested by the White Hous
 CONCLUDE = ("This concludes operations under the Emergency Alert System. All normal programming operations may now resume.")
 
 
+ORIGINATOR_SPOKEN = {"PEP": "the Primary Entry Point system", "CIV": "the Civil Authorities", "WXR": "the National Weather Service",
+                     "EAS": "an EAS participant"}
+
+
+def is_fake(cfg, alert):
+    """The joke: a national emergency (EAN) can only come from the Primary Entry Point system (PEP).  Anything else
+    is somebody being funny - the normal sequence plays, then it is exposed as a fake."""
+    return bool(getattr(cfg, "ean_fake_on", False) and alert is not None
+                and (alert.eee or "").upper() == "EAN" and (alert.org or "").upper() != "PEP")
+
+
+def fake_text(cfg, org=""):
+    org = (org or "").upper()
+    who = ORIGINATOR_SPOKEN.get(org) or (f"the originator code {' '.join(org)}" if org else "somebody else")
+    return str(getattr(cfg, "ean_fake_script", "") or "").replace("{originator}", who)
+
+
 def loop_text(cfg):
     st, area = local.station_name(cfg), local.area_name(cfg)
     return (f"This is an Emergency Action Notification. All broadcast stations and cable systems shall transmit this "
@@ -35,9 +52,11 @@ class Ean:
         self.engine = engine
         self._cache = {}
         self._lock = threading.Lock()
+        self.fake_org = ""                      # originator of the EAN being exposed (spoken in the reveal)
 
     def text(self, kind):
-        return {"intro": INTRO, "message": MESSAGE, "loop": loop_text(self.engine.cfg), "conclude": CONCLUDE}[kind]
+        return {"intro": INTRO, "message": MESSAGE, "loop": loop_text(self.engine.cfg), "conclude": CONCLUDE,
+                "fake": fake_text(self.engine.cfg, self.fake_org)}[kind]
 
     def wav_text(self, text, name="attack"):
         """(path, seconds) of any text read aloud (used to repeat an attack warning), or (None, 0)."""
